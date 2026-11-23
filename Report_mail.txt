@@ -1,0 +1,180 @@
+import os
+import smtplib
+import json
+import pandas as pd
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+
+class GenericReportEmailer:
+    def __init__(self, config_path="config.json"):
+        """
+        Initializes the generic email sender by reading parameters and data file path from an external JSON config file.
+        """
+        if not os.path.exists(config_path):
+            raise FileNotFoundError(f"Configuration Error: Config file '{config_path}' not found.")
+        
+        with open(config_path, 'r', encoding='utf-8') as f:
+            self.config = json.load(f)
+
+        # Extract global server, BAU, and default data path settings from JSON
+        self.smtp_server = self.config.get("smtp_server")
+        self.smtp_port = self.config.get("smtp_port")
+        self.sender_email = self.config.get("sender_email")
+        self.sender_password = self.config.get("sender_password")
+        self.default_bau_email = self.config.get("default_bau_email")
+        self.default_data_file_path = self.config.get("data_file_path")
+
+    def _validate_file(self, file_path):
+        """Requirement 4: Strict file validation before triggering email."""
+        if not file_path:
+            raise ValueError("File path cannot be empty.")
+        if not os.path.exists(file_path):
+            raise FileNotFoundError(f"Validation Error: The file '{file_path}' does not exist.")
+        if os.path.getsize(file_path) == 0:
+            raise ValueError(f"Validation Error: The file '{file_path}' is empty.")
+        
+        with open(file_path, 'r', encoding='utf-8') as f:
+            first_line = f.readline()
+            if '|' not in first_line:
+                raise ValueError("Validation Error: The file does not appear to be pipe-delimited.")
+        return True
+
+    def _parse_pipe_to_html(self, file_path):
+        """Requirement 1: Convert pipe-delimited data input to tabular HTML format."""
+        try:
+            df = pd.read_csv(file_path, sep='|')
+            html_table = df.to_html(index=False, classes='stats-table', border=0)
+            return html_table
+        except Exception as e:
+            raise RuntimeError(f"Error parsing pipe-delimited file: {str(e)}")
+
+    def send_report(self, to_addresses, subject, custom_html_body, data_file_path=None, regards="Regards,<br><b>Data Engineering Team</b>"):
+        """
+        Requirements 2, 3, & 5: Generic trigger for stats mail sending with custom body, 
+        tabular data, default BAU CC inclusion, and a footer regards section.
+        """
+        # Fallback to the data file path specified in config.json if not passed explicitly
+        target_file_path = data_file_path if data_file_path else self.default_data_file_path
+
+        # 1. Perform File Validation
+        self._validate_file(target_file_path)
+
+        # 2. Convert pipe data into an HTML table format
+        table_html = self._parse_pipe_to_html(target_file_path)
+
+        # 3. Assemble complete HTML message body with professional slate header (#2c3e50) and footer
+        full_html_content = f"""
+        <html>
+        <head>
+            <style>
+                body {{
+                    font-family: Arial, sans-serif;
+                    color: #333333;
+                    line-height: 1.6;
+                    font-size: 14px;
+                }}
+                .custom-content {{
+                    margin-bottom: 20px;
+                }}
+                .stats-table {{
+                    border-collapse: collapse;
+                    width: 100%;
+                    margin-top: 10px;
+                    margin-bottom: 20px;
+                    font-size: 13px;
+                }}
+                .stats-table th, .stats-table td {{
+                    border: 1px solid #e0e0e0;
+                    padding: 10px 12px;
+                    text-align: left;
+                }}
+                /* Professional slate header color */
+                .stats-table th {{
+                    background-color: #2c3e50;
+                    color: #ffffff;
+                    font-weight: 600;
+                    letter-spacing: 0.5px;
+                }}
+                .stats-table tr:nth-child(even) {{
+                    background-color: #f8f9fa;
+                }}
+                .stats-table tr:hover {{
+                    background-color: #f1f3f5;
+                }}
+                .email-footer {{
+                    margin-top: 15px;
+                    font-size: 14px;
+                }}
+            </style>
+        </head>
+        <body>
+            <div class="custom-content">
+                {custom_html_body}
+            </div>
+            <div class="table-container">
+                {table_html}
+            </div>
+            <div class="email-footer">
+                {regards}
+            </div>
+        </body>
+        </html>
+        """
+
+        # Normalize recipients
+        if isinstance(to_addresses, str):
+            to_list = [to_addresses]
+        else:
+            to_list = list(to_addresses)
+
+        # 4. Include BAU group mail ID by default (Added to CC)
+        cc_list = [self.default_bau_email] if self.default_bau_email else []
+        all_recipients = to_list + cc_list
+
+        # 5. Construct MIME email container
+        msg = MIMEMultipart('alternative')
+        msg['From'] = self.sender_email
+        msg['To'] = ", ".join(to_list)
+        if cc_list:
+            msg['Cc'] = ", ".join(cc_list)
+        msg['Subject'] = subject
+
+        # Attach HTML body
+        msg.attach(MIMEText(full_html_content, 'html'))
+
+        # 6. Connect to SMTP server and trigger email
+        try:
+            with smtplib.SMTP(self.smtp_server, self.smtp_port) as server:
+                server.starttls()
+                server.login(self.sender_email, self.sender_password)
+                server.sendmail(self.sender_email, all_recipients, msg.as_string())
+            print(f"✅ Success: Report email sent successfully to {to_list} (CC: {cc_list})")
+        except Exception as e:
+            print(f"❌ Error: Failed to send email. Details: {str(e)}")
+            raise e
+
+
+# ==========================================
+# Example Execution Usage
+# ==========================================
+if __name__ == "__main__":
+    try:
+        # Initialize emailer using config.json (which now includes the data file path)
+        mailer = GenericReportEmailer(config_path="config.json")
+
+        # Define custom message body above table
+        html_body = """
+        <p>Hi Team,</p>
+        <p>Please find the execution metrics for today's data pipeline below.</p>
+        """
+
+        # Trigger the report email (uses data path from config.json automatically)
+        mailer.send_report(
+            to_addresses=["stakeholder1@yourcompany.com", "stakeholder2@yourcompany.com"],
+            subject="Daily Pipeline Statistics Report",
+            custom_html_body=html_body,
+            regards="Best regards,<br><b>Data Engineering Team</b>"
+        )
+
+    except Exception as err:
+        print(f"Execution halted: {err}")
