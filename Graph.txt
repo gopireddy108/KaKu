@@ -1,0 +1,144 @@
+"""
+Teradata job timing report
+- Reads job start/end times from Teradata
+- Builds one chart per job (last N days)
+- Emails all charts (inline + attached)
+
+pip install teradatasql pandas matplotlib
+"""
+import io
+import smtplib
+import sys
+from email.message import EmailMessage
+
+import matplotlib
+matplotlib.use("Agg")  # no display needed
+import matplotlib.dates as mdates
+import matplotlib.pyplot as plt
+import pandas as pd
+import teradatasql
+
+# ------------------------- CONFIG -------------------------
+TD_HOST = "your-teradata-host"
+TD_USER = "your_user"
+TD_PASSWORD = "your_password"
+
+# Change table/column names to match yours
+TABLE = "MY_DB.JOB_RUN_LOG"
+COL_JOB, COL_START, COL_END = "JOB_NAME", "START_TIME", "END_TIME"
+
+JOBS = ["JOB_1", "JOB_2", "JOB_3", "JOB_4",
+        "JOB_5", "JOB_6", "JOB_7", "JOB_8"]
+
+DAYS = 14          # 14 for 2 weeks, 30 for 1 month (or pass as argv[1])
+
+SMTP_HOST = "smtp.yourcompany.com"
+SMTP_PORT = 25
+SMTP_USER = None   # set if your server needs login
+SMTP_PASS = None
+MAIL_FROM = "reports@yourcompany.com"
+MAIL_TO = ["you@yourcompany.com"]
+# ----------------------------------------------------------
+
+
+def fetch_data(days: int) -> pd.DataFrame:
+    placeholders = ",".join("?" * len(JOBS))
+    sql = f"""
+        SELECT {COL_JOB} AS job_name,
+               {COL_START} AS start_time,
+               {COL_END} AS end_time
+        FROM {TABLE}
+        WHERE {COL_JOB} IN ({placeholders})
+          AND {COL_START} >= CURRENT_TIMESTAMP - INTERVAL '{int(days)}' DAY
+        ORDER BY {COL_JOB}, {COL_START}
+    """
+    with teradatasql.connect(host=TD_HOST, user=TD_USER, password=TD_PASSWORD) as con:
+        with con.cursor() as cur:
+            cur.execute(sql, JOBS)
+            rows = cur.fetchall()
+    df = pd.DataFrame(rows, columns=["job_name", "start_time", "end_time"])
+    df["start_time"] = pd.to_datetime(df["start_time"])
+    df["end_time"] = pd.to_datetime(df["end_time"])
+    df["duration_min"] = (df["end_time"] - df["start_time"]).dt.total_seconds() / 60
+    df["run_date"] = df["start_time"].dt.normalize()
+    # time of day as decimal hours (e.g. 14.5 = 2:30 PM)
+    df["start_hr"] = df["start_time"].dt.hour + df["start_time"].dt.minute / 60
+    df["end_hr"] = (df["end_time"] - df["run_date"]).dt.total_seconds() / 3600
+    return df
+
+
+def make_chart(job: str, d: pd.DataFrame, days: int) -> bytes:
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(10, 7), sharex=True,
+                                   gridspec_kw={"height_ratios": [2, 1]})
+
+    # Top: start & end time of day
+    ax1.plot(d["run_date"], d["start_hr"], marker="o", label="Start", color="tab:blue")
+    ax1.plot(d["run_date"], d["end_hr"], marker="s", label="End", color="tab:red")
+    ax1.fill_between(d["run_date"], d["start_hr"], d["end_hr"], alpha=0.15)
+    ax1.set_ylabel("Time of day (hour)")
+    ax1.set_title(f"{job} - last {days} days")
+    ax1.grid(alpha=0.3)
+    ax1.legend()
+
+    # Bottom: duration
+    ax2.bar(d["run_date"], d["duration_min"], color="tab:green", width=0.6)
+    avg = d["duration_min"].mean()
+    ax2.axhline(avg, color="black", ls="--", lw=1, label=f"Avg {avg:.1f} min")
+    ax2.set_ylabel("Duration (min)")
+    ax2.grid(alpha=0.3)
+    ax2.legend()
+    ax2.xaxis.set_major_formatter(mdates.DateFormatter("%d-%b"))
+    fig.autofmt_xdate()
+
+    buf = io.BytesIO()
+    fig.tight_layout()
+    fig.savefig(buf, format="png", dpi=110)
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def send_mail(charts: dict, days: int):
+    msg = EmailMessage()
+    msg["Subject"] = f"Job run report - last {days} days"
+    msg["From"] = MAIL_FROM
+    msg["To"] = ", ".join(MAIL_TO)
+    msg.set_content("Please view this email in an HTML-capable client.")
+
+    html = [f"<h2>Job run report - last {days} days</h2>"]
+    for job in charts:
+        html.append(f'<h3>{job}</h3><img src="cid:{job}">')
+    msg.add_alternative("".join(html), subtype="html")
+
+    html_part = msg.get_payload()[1]
+    for job, png in charts.items():
+        html_part.add_related(png, maintype="image", subtype="png", cid=f"<{job}>")
+        msg.add_attachment(png, maintype="image", subtype="png", filename=f"{job}.png")
+
+    with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as s:
+        if SMTP_USER:
+            s.starttls()
+            s.login(SMTP_USER, SMTP_PASS)
+        s.send_message(msg)
+
+
+def main():
+    days = int(sys.argv[1]) if len(sys.argv) > 1 else DAYS
+    df = fetch_data(days)
+
+    charts = {}
+    for job in JOBS:
+        d = df[df["job_name"] == job]
+        if d.empty:
+            print(f"No data for {job}, skipping")
+            continue
+        charts[job] = make_chart(job, d, days)
+
+    if charts:
+        send_mail(charts, days)
+        print(f"Mail sent with {len(charts)} charts")
+    else:
+        print("No data found, no mail sent")
+
+
+if __name__ == "__main__":
+    main()
